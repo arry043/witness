@@ -1542,15 +1542,24 @@ def deps_of(path, text):
         for m in re.finditer(r"(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*[\"']([\w.-]+:[\w.-]+)(?::[^\"']*)?[\"']", text):
             out.add(("maven", m.group(1)))
     elif p == "pubspec.yaml":
-        section = ""
+        section, indent, entries = "", None, []  # entries: [name, comes_with_flutter_sdk]
         for ln in text.splitlines():
-            top = re.match(r"^([A-Za-z_][\w-]*):", ln)
+            top = re.match(r"^(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][\w-]*)):", ln)
             if top:
-                section = top.group(1)
-            elif section in ("dependencies", "dev_dependencies", "dependency_overrides"):
-                m = re.match(r"^  ([a-z][a-z0-9_]*):", ln)
-                if m:
-                    out.add(("pub", m.group(1)))
+                section, indent = next(g for g in top.groups() if g), None
+                continue
+            if section not in ("dependencies", "dev_dependencies", "dependency_overrides"):
+                continue
+            m = re.match(r"^(\s+)(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*)):(.*)$", ln)
+            if not m:
+                continue
+            if indent is None:
+                indent = len(m.group(1))  # the first entry sets the indentation for its section
+            if len(m.group(1)) == indent:
+                entries.append([next(g for g in m.groups()[1:4] if g), bool(re.search(r"sdk:\s*['\"]?flutter\b", m.group(5)))])
+            elif entries and re.match(r"^\s+(?:'sdk'|\"sdk\"|sdk):\s*['\"]?flutter['\"]?\s*(?:#.*)?$", ln):
+                entries[-1][1] = True  # flutter, flutter_test and the like come with Flutter, they are not packages
+        out |= {("pub", name) for name, sdk in entries if not sdk}
     return out
 
 
