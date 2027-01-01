@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 
 from . import langs as L
+from . import file_paths
 from . import login_cookies
 from .blocks import short
 
@@ -561,6 +562,7 @@ def line_detectors(fc, out, moved=frozenset()):
                                "part of a comment. Is it meant?" % ("A hidden line break inside a line" if ln else "The file's encoding (%s) can hide line breaks" % code(cookie.group(1)))))
     cli = bool(re.search(r"__main__|argparse|click\.command|package main|fn main\(|cli|bin/|scripts?/", (fc.head or "") + path))
     added_text = "\n".join(t for _, t in fc.added)
+    from_request = file_paths.lines(fc.head, fc.added_lines) if lang == "python" and not test and "request" in (fc.head or "") else ()
     old_skips = _old_skips(fc) if test and L.SKIP_MARKER.search(added_text) else ()
     for ln, t in fc.added:
         s = t.strip()
@@ -628,6 +630,9 @@ def line_detectors(fc, out, moved=frozenset()):
                     m = w
             if m and not in_string(t, m) and not (m.group(0).startswith("verify") and _in_signature(fc, ln)):
                 out.append(finding("D-S3", "high", path, ln, "Security setting weakened: %s. Is this meant for production?" % code(s)))
+            if ln in from_request:
+                out.append(finding("D-S3", "medium", path, ln, "This file path is built from request input: %s. Could it point outside "
+                                   "the intended folder (../../), or is the name cleaned first?" % code(s)))
         if fc.is_migration or MIGRATION.search(path):
             if DESTRUCTIVE_SQL.search(t):
                 out.append(finding("D-O3", "critical", path, ln, "Destructive schema change: %s. Is there a backup or a way back?" % code(s)))

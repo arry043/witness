@@ -265,6 +265,194 @@ class SeededMistakes(unittest.TestCase):
         self.assertIn("D-S2", d)
         self.assertIn("D-S3", d)
 
+    def test_file_path_from_request_input(self):
+        base = {"app/up.py": "X = 1\n"}
+        direct = {"app/up.py": "def show(request):\n"
+                               "    return open('uploads/' + request.args['name']).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, direct)))
+        via_name = {"app/up.py": "def show(request):\n"
+                                 "    name = request.args['name']\n"
+                                 "    return open('uploads/' + name).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, via_name)))
+        joined = {"app/up.py": "def show(request):\n"
+                               "    name = request.args['name']\n"
+                               "    path = os.path.join('uploads', name)\n"
+                               "    return open(path).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, joined)))
+        fstring = {"app/up.py": "def show(request):\n"
+                                "    return open(f\"uploads/{request.args['name']}\").read()\n"}
+        self.assertIn("D-S3", detectors(review(base, fstring)))
+
+    def test_cleaned_or_fixed_file_path_is_not_flagged(self):
+        base = {"app/up.py": "X = 1\n"}
+        cleaned = {"app/up.py": "def show(request):\n"
+                                "    name = secure_filename(request.files['f'].filename)\n"
+                                "    return send_file('uploads/' + name)\n"}
+        self.assertNotIn("D-S3", detectors(review(base, cleaned)))
+        fixed = {"app/up.py": "def show():\n    return open('uploads/report.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, fixed)))
+        recleaned = {"app/up.py": "def show(request):\n"
+                                  "    name = request.args['name']\n"
+                                  "    name = secure_filename(name)\n"
+                                  "    return open('uploads/' + name).read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, recleaned)))
+
+    def test_request_taint_stays_in_its_function(self):
+        base = {"app/up.py": "X = 1\n"}
+        other = {"app/up.py": "def show(request):\n"
+                              "    name = request.args['name']\n"
+                              "    return name\n\n"
+                              "def fixed(name):\n"
+                              "    return open('uploads/' + name).read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, other)))
+        module = {"app/up.py": "name = request.args['name']\n\n"
+                               "def fixed():\n"
+                               "    return open('uploads/name.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, module)))
+
+    def test_only_the_path_argument_is_checked(self):
+        base = {"app/up.py": "X = 1\n"}
+        written = {"app/up.py": "def save(request):\n"
+                                "    open('out.bin', 'wb').write(request.data)\n"
+                                "    open('log.txt', 'w').write(request.form['msg'])\n"}
+        self.assertNotIn("D-S3", detectors(review(base, written)))
+        # an unrelated secure_filename on the line does not clean the path
+        beside = {"app/up.py": "def show(request):\n"
+                               "    name = request.args['name']\n"
+                               "    data = open('uploads/' + name).read(); cleaned = secure_filename('x.txt')\n"
+                               "    return data\n"}
+        self.assertIn("D-S3", detectors(review(base, beside)))
+        # a tainted word inside the fixed path string is not the variable
+        literal = {"app/up.py": "def show(request):\n"
+                                "    report = request.args['report']\n"
+                                "    return open('uploads/report.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, literal)))
+        qualified = {"app/up.py": "def show(request):\n"
+                                  "    return flask.send_file(request.args['p'])\n\n"
+                                  "def other(request):\n"
+                                  "    return pathlib.Path(request.args['p']).read_bytes()\n"}
+        self.assertIn("D-S3", detectors(review(base, qualified)))
+
+    def test_request_paths_read_with_the_parser(self):
+        name, base = "    name = request.args['name']\n", {"app/up.py": "X = 1\n"}
+        sql = '    db.execute("""\n        SELECT 1\n    """, (1,))\n'
+        for want, code in (
+                (True, sql + name + "    open('u/' + name)\n"),  # reading goes on after a text over several lines
+                (False, name + sql + "\ndef fixed(name):\n    open(name)\n"),
+                (True, name + "    (UPLOADS / name).read_text()\n"),
+                (True, name + "    if (not name or\n            len(name) > 50):\n        name = 'd.txt'\n    open('u/' + name)\n"),
+                (True, name + "    p = 'u/' + \\\n        name\n    open(p)\n"),
+                (True, "    if (name := request.args['name']):\n        open(name)\n"),
+                (True, "    for f in request.files.values():\n        open('u/' + f.filename)\n"),
+                (True, "    try:\n        name = request.args['name']\n    except KeyError:\n        return\n    else:\n        open(name)\n"),
+                (True, "    open(request.get_json()['name'])\n"),
+                (False, name + "    if name:\n        name = secure_filename(name)\n    open('u/' + name)\n"),
+                (False, name + "    open('u/' + os.path.basename(name))\n"),
+                (False, "    open('u/%d.txt' % int(request.args['id']))\n"),
+                (False, name + "    # open('u/' + name)\n"),
+                (False, "    user = User.query.get(request.args['id'])\n    open(user.avatar)\n"),
+                (True, "    return open(request.args['n']).name\n"),
+                (True, "    f = request.FILES['f']\n    open('u/' + f.name, 'wb')\n"),
+                (True, name + "    everyone = [name for name in ITEMS]\n    open(name)\n"),
+                (True, name + "    try:\n        name = int(name)\n    except ValueError:\n        pass\n    open(name)\n"),
+                (False, name + "    try:\n        name = int(name)\n    except ValueError:\n        abort(400)\n    open(name)\n"),
+                (False, name + "    if name not in ALLOWED:\n        abort(404)\n    open('u/' + name)\n"),
+                (False, "    open('u/' + Path(request.args['name']).name)\n"),
+                (False, "    return Path(request.files['f'].filename).suffix\n"),
+                (False, "    return request.FILES['f'].open()\n"),
+                (False, "    for n in [secure_filename(f.filename) for f in request.files.getlist('f')]:\n        open('u/' + n)\n"),
+                (False, "    for n in request.args.getlist('n'):\n        if n not in ALLOWED:\n            continue\n        open(n)\n"),
+                (False, name + "    if name in ALLOWED:\n        return open('u/' + name)\n"),
+                (False, name + "    if not name or name not in ALLOWED:\n        abort(404)\n    open(name)\n"),
+                (True, name + "    if name in BLOCKED:\n        abort(404)\n    open(name)\n"),
+                (True, name + "    if name in ALLOWED or admin:\n        open(name)\n"),
+                (False, name + "    try:\n        return cache[name]\n    except KeyError:\n        name = 'd.txt'\n    open(name)\n"),
+                (True, "    try:\n        name = request.args['n']\n        return work(name)\n    except OSError:\n        open(name)\n"),
+                (True, "    name = 'd'\n    try:\n        x()\n    finally:\n        name = request.args['n']\n    open(name)\n"),
+                (True, "    for k in KEYS:\n        name = request.args[k]\n        if name:\n            break\n        name = 'd'\n    open(name)\n"),
+                (True, name + "    with suppress(KeyError):\n        return cache[name]\n    open(name)\n"),
+                (False, "    return send_file(io.BytesIO(request.data))\n"),
+                (False, "    open('u/%s' % request.args.get('id', type=int))\n"),
+                (True, "    for n in sorted(request.args.getlist('n'), key=len):\n        open(n)\n"),
+                (True, "    f = request.files['f']\n    f.save(os.path.join('u', f.filename))\n"),
+                (True, "    f = request.files['f']\n    path = 'u/' + f.filename\n    f.save(path)\n"),
+                (False, "    f = request.files['f']\n    f.save('u/' + secure_filename(f.filename))\n"),
+                (False, "    form.save(request.POST)\n"),
+                (False, "    f = request.files['f']\n    _, ext = os.path.splitext(f.filename)\n    f.save('u/' + uuid4().hex + ext)\n"),
+                (False, "    f = request.files['f']\n    f.save('u/' + uuid4().hex + '.' + f.filename.rsplit('.', 1)[1].lower())\n"),
+                (True, "    f = request.files['f']\n    stem, ext = os.path.splitext(f.filename)\n    f.save('u/' + stem + ext)\n"),
+                (False, name + "    open(safe_join('u', name))\n"),
+                (False, name + "    open(name if name in ALLOWED else 'd.txt')\n"),
+                (True, name + "    open('d.txt' if not name else name)\n"),
+                (True, name + "    open('d.txt' if name in ALLOWED else name)\n"),
+                (False, name + "    return open(name) if name in ALLOWED else None\n"),
+                (False, name + "    return name in ALLOWED and open(name)\n"),
+                (True, name + "    return name in ALLOWED or open(name)\n"),
+                (False, "    return [open(n) for n in request.args.getlist('n') if n in ALLOWED]\n"),
+                (True, "    try:\n        f = request.files['f']\n    except KeyError:\n        f = None\n    f.save('u/' + f.filename)\n"),
+                (True, "    f = request.files['f'] if 'f' in request.files else None\n    f.save('u/' + f.filename)\n"),
+                (True, "    for key, f in request.files.items():\n        f.save('u/' + f.filename)\n"),
+                (True, "    for i, f in enumerate(request.files.getlist('f')):\n        f.save('u/' + f.filename)\n"),
+                (False, "    for i, f in enumerate(request.files.getlist('f')):\n        f.save('u/%d.png' % i)\n"),
+                (True, "    if ok and (n := request.args.get('n')):\n        open(n)\n"),
+                (True, "    if request.method == 'POST' and (f := request.files.get('f')):\n        f.save('u/' + f.filename)\n"),
+                (True, "    if request.method == 'POST' and (n := request.form.get('n')):\n        open(n)\n"),
+                (True, "    f, n = request.files['f'], request.form['n']\n    f.save('u/' + f.filename)\n"),
+                (True, "    files = [f for f in request.files.getlist('f') if f.filename]\n    for f in files:\n        f.save('u/' + f.filename)\n"),
+                (False, "    open(x" + ".filename()" * 60 + ")\n"),  # must not take for ever
+                (False, "    try:\n" + "".join("        x%d = x%d\n" % (n + 1, n) for n in range(2000)) + "    except OSError:\n        pass\n"),
+                (False, "    x = " + 'f"{' * 2000 + "\n")):  # nested this deep it can't be read, and must not stop the review
+            with self.subTest(code[:80]):
+                found = detectors(review(base, {"app/up.py": "def show(request):\n" + code}))
+                (self.assertIn if want else self.assertNotIn)("D-S3", found)
+        # cleaning removed above an open() that didn't change: the question goes on the changed line
+        before = "def show(request):\n    name = secure_filename(request.args['name'])\n    return open('u/' + name).read()\n"
+        after = before.replace("secure_filename(request.args['name'])", "request.args['name']")
+        self.assertIn("D-S3", detectors(review({"app/up.py": before}, {"app/up.py": after})))
+        before = "def show(request):\n    name = request.args['name']\n    path = 'u/' + secure_filename(name)\n    return open(path).read()\n"
+        self.assertIn("D-S3", detectors(review({"app/up.py": before}, {"app/up.py": before.replace("secure_filename(name)", "name")})))
+
+    def test_request_path_review_points(self):
+        base = {"app/up.py": "X = 1\n"}
+        # os.path is not the tainted variable path, and a comment is not code
+        attr = {"app/up.py": "def show(request):\n"
+                             "    path = request.args['p']\n"
+                             "    path = os.path.join('uploads', secure_filename(path))\n"
+                             "    return open(os.path.join('static', 'x.txt')).read()\n\n"
+                             "def other():\n"
+                             "    fixed = 'a.txt'  # not request.args\n"
+                             "    return open(fixed).read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, attr)))
+        # every Path component counts, including one joined with /
+        parts = {"app/up.py": "def show(request):\n"
+                              "    return Path('uploads', request.args['name']).read_bytes()\n\n"
+                              "def other(request):\n"
+                              "    return (Path('uploads') / request.args['name']).read_bytes()\n"}
+        self.assertIn("D-S3", detectors(review(base, parts)))
+        # annotated and wrapped assignments carry taint; a keyword argument does not clean it
+        wrapped = {"app/up.py": "def show(request):\n"
+                                "    name: str = request.args['name']\n"
+                                "    path = os.path.join(\n"
+                                "        'uploads', name)\n"
+                                "    render(name='x.txt')\n"
+                                "    return open(path).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, wrapped)))
+        # a clean value set only in a branch does not clean the request value
+        branch = {"app/up.py": "def show(request):\n"
+                               "    name = request.args.get('name')\n"
+                               "    if not name:\n"
+                               "        name = 'default.txt'\n"
+                               "    return open('uploads/' + name).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, branch)))
+        # a wrapped def signature does not end the function before its body
+        sig = {"app/up.py": "def show(\n"
+                            "        request):\n"
+                            "    name = request.args['name']\n"
+                            "    return open('uploads/' + name).read()\n\n"
+                            "def fixed(name):\n"
+                            "    return open('uploads/' + name).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, sig)))
+
     def test_debug_statements_outside_tests(self):
         for ext, line in [("js", "debugger"), ("ts", "debugger; // stop"),
                           ("js", "if (ready) debugger;"),
