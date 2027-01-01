@@ -255,6 +255,16 @@ class SeededMistakes(unittest.TestCase):
         r = review(TS_BASE, {"package.json": TS_BASE["package.json"].replace('"express":"^4.19.0"', '"express":"^4.19.0","fast-cart-utilz":"1.0.0"')})
         self.assertIn("D-H3", detectors(r))
 
+    def test_new_dart_dependency(self):
+        base = {"pubspec.yaml": "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n  http: ^1.2.0\n"}
+        head = {"pubspec.yaml": base["pubspec.yaml"] + "  fast_cart_utilz: ^1.0.0\n"}
+        self.assertIn("D-H3", detectors(review(base, head)))
+
+    def test_dart_dependency_version_change_is_not_new(self):
+        base = {"pubspec.yaml": "name: app\ndependencies:\n  http: ^1.2.0\ndev_dependencies:\n  test: ^1.25.0\n"}
+        head = {"pubspec.yaml": base["pubspec.yaml"].replace("^1.2.0", "^1.3.0")}
+        self.assertNotIn("D-H3", detectors(review(base, head)))
+
     def test_security(self):
         r = review(PY_BASE, {"app/pay.py": PY_BASE["app/pay.py"] + "\n\ndef fetch(url):\n    import requests, subprocess\n"
                                                                   "    subprocess.run('curl ' + url, shell=True)\n"

@@ -1541,10 +1541,20 @@ def deps_of(path, text):
     elif re.fullmatch(r"build\.gradle(\.kts)?", p):
         for m in re.finditer(r"(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*[\"']([\w.-]+:[\w.-]+)(?::[^\"']*)?[\"']", text):
             out.add(("maven", m.group(1)))
+    elif p == "pubspec.yaml":
+        section = ""
+        for ln in text.splitlines():
+            top = re.match(r"^([A-Za-z_][\w-]*):", ln)
+            if top:
+                section = top.group(1)
+            elif section in ("dependencies", "dev_dependencies", "dependency_overrides"):
+                m = re.match(r"^  ([a-z][a-z0-9_]*):", ln)
+                if m:
+                    out.add(("pub", m.group(1)))
     return out
 
 
-MANIFESTS = re.compile(r"(^|/)(package\.json|composer\.json|requirements[\w.-]*\.(txt|in)|pyproject\.toml|go\.mod|Cargo\.toml|Gemfile|pom\.xml|build\.gradle(\.kts)?)$")
+MANIFESTS = re.compile(r"(^|/)(package\.json|composer\.json|requirements[\w.-]*\.(txt|in)|pyproject\.toml|go\.mod|Cargo\.toml|Gemfile|pom\.xml|build\.gradle(\.kts)?|pubspec\.yaml)$")
 
 
 def registry_check(eco, name, timeout=4):
